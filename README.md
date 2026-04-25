@@ -76,7 +76,7 @@ There is API integration with Mongo for `comments` collection. Uses new `comment
 
 API integration for `users`, `projects`, `tasks` remains in PostgeSQL. 
 
-To get a token for login you need to run postgres container as well. These commands allow to run all the containers needed:
+To get a login token you need to run postgres container as well. These commands allow to run all the containers needed:
 ```
 docker compose down
 docker compose build --no-cache myservice
