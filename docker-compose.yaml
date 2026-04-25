@@ -1,10 +1,21 @@
-version: '3.8'
-
 services:
   myservice:
     build: .
     ports:
-      - "8080:8080"
+      - "8082:8080"
+    environment:
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_USER=myservice
+      - DB_PASSWORD=myservice
+      - DB_NAME=myservice_db
+      - PG_CONNECTION=postgresql://myservice:myservice@postgres:5432/myservice_db
+      - MONGO_CONNECTION=mongodb://mongodb:27017/myservice_mongo
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mongodb:
+        condition: service_started
     volumes:
       - ./configs:/app/configs:ro
     restart: unless-stopped
@@ -12,9 +23,46 @@ services:
   swagger-ui:
     image: swaggerapi/swagger-ui
     ports:
-      - "8081:8080"
+      - "8083:8080"
     environment:
       - SWAGGER_JSON=/openapi.yaml
     volumes:
       - ./openapi.yaml:/openapi.yaml:ro
     restart: unless-stopped
+
+  postgres:
+    image: postgres:14
+    environment:
+      POSTGRES_USER: myservice
+      POSTGRES_PASSWORD: myservice
+      POSTGRES_DB: myservice_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # - ./postgresql/schemas:/docker-entrypoint-initdb.d:ro
+      - ./postgresql/schemas/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./postgresql/schemas/data.sql:/docker-entrypoint-initdb.d/02_data.sql:ro
+      # - ./postgresql/schemas/bigger_data.sql:/docker-entrypoint-initdb.d/03_bigger_data.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U myservice -d myservice_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  mongodb:
+    image: mongo:7
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodb_data:/data/db
+      # - ./mongodb:/docker-entrypoint-initdb.d:ro
+      - ./mongodb/validation.js:/docker-entrypoint-initdb.d/01_validation.js:ro
+      - ./mongodb/data.js:/docker-entrypoint-initdb.d/02_data.js:ro
+    restart: unless-stopped
+    command: mongod --bind_ip_all
+
+volumes:
+  postgres_data:
+  mongodb_data:

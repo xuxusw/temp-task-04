@@ -1,15 +1,246 @@
 # myservice
 
-REST API сервис для управления проектами и задачами (вариант 8 "Управление проектами").
+Проектирование и работа с MongoDB (вариант 8 "Управление проектами").
+
+This work adds MongoDB collections to the REST API service (in main branch) with PostgreSQL database (and partial Mongo database).
 
 C++ service for project and task management that uses [userver framework](https://github.com/userver-framework/userver).
 
 ## Technology Stack:
 * C++20 + userver framework
 * JWT Authentication (jwt-cpp v0.7.2)
+* PostgreSQL 14
+* MongoDB 7
 * OpenAPI 3.0
-* Docker 
+* Docker + Docker Compose
 
+## MongoDB
+
+Описание содержится в `schema_design.md`.  
+Новые файлы:
+```
+myservice/
+├── mongodb/
+│   ├── data.js
+│   ├── docker_commands.md
+│   ├── queries.js
+│   ├── schema_design.md
+│   ├── validation.js
+├── src/
+│   ├── handlers/
+│   │   ├── comment_handlers.cpp
+│   │   ├── comment_handlers.hpp
+│   ├── models/
+│   │   ├── comment.hpp
+│   ├── storage/
+│   │   ├── mongodb_storage.cpp
+│   │   ├── mongodb_storage.hpp
+```
+
+Для основных сущностей (`users`, `projects`, `tasks`) в MongoDB созданы коллекции с тестовыми данными (`data.js`), валидацией (`validation.js`) и CRUD-примерами (`queries.js`). 
+
+Добавлены новые сущности `comments`, `task_history` и `notifications` для демонстрации работы с неструктурированными данными. Для них тоже созданы коллекции с тестовыми данными (`data.js`), валидацией (`validation.js`) и CRUD-примерами (`queries.js`). Они прописаны для демонстрации сценариев, где документная модель более удобна:  
+comments - иерархическая структура (вложенные replies);  
+task_history - лог изменений (много записей, не нагружают основную БД);  
+notifications - разные типы уведомлений с разными полями.  
+
+`replies` вложены в документ комментария `comments` (embedded).  
+`metadata` вложены в документ уведомления `notifications` (embedded).
+
+## Docker run
+Start the container:
+```
+docker compose up -d mongodb
+```
+Run the command to see collections made: 
+```
+docker compose exec mongodb mongosh myservice_mongo --eval "show collections"
+```
+Enter the container to test queries:
+```
+docker compose exec mongodb mongosh myservice_mongo
+```
+Now you can run commands from `queries.js`.  
+After you are done, stop and delete the container:
+```
+docker compose down -v
+```
+## MongoDB API
+
+There is API integration with Mongo for `comments` collection. Uses new `comment_handlers.hpp/cpp` with support for nested reply structure using embedded documents. Each comment document contains a `replies` array with nested reply objects (author, text, timestamp), avoiding separate JOIN operations.  
+
+**API endpoints** (implemented in `comment_handlers.hpp/cpp`):
+  - `POST /api/tasks/{taskId}/comments` - Add comment to task
+  - `GET /api/tasks/{taskId}/comments` - Get all comments with nested replies
+  - `POST /api/comments/{commentId}/replies` - Add reply to existing comment
+
+API integration for `users`, `projects`, `tasks` remains in PostgeSQL. 
+
+To get a token for login you need to run postgres container as well. These commands allow to run all the containers needed:
+```
+docker compose down
+docker compose build --no-cache myservice
+docker compose up -d
+# or docker compose up (to see logs)
+```
+```
+docker compose exec mongodb mongosh myservice_mongo --eval "show collections"
+```
+```
+curl http://127.0.0.1:8082/hello?name=userver
+```
+```
+docker compose exec postgres pg_isready -U myservice
+```
+```
+docker compose exec postgres psql -U myservice -d myservice_db -c "\dt"
+```
+There is testuser already registered in postgres database, so you can just login:
+```
+curl -v -X POST http://localhost:8082/api/login   -H "Content-Type: application/json"   -d '{
+    "login": "testuser",
+    "password": "123456"
+  }'
+```
+```
+TOKEN="<your-token>"
+```
+#### POST /api/tasks/{taskId}/comments
+```
+curl -X POST "http://localhost:8082/api/tasks/1/comments" \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{
+    "author": "Тестовый Пользователь",
+    "text": "Это тестовый комментарий из curl"
+  }'
+```
+#### see all comments
+```
+docker compose exec mongodb mongosh myservice_mongo --eval "db.comments.find().pretty()"
+```
+#### change <comment_id> to real comment ObjectId from Mongo
+COMMENT_ID="<comment_id>"  
+for example:  
+COMMENT_ID="69ecc862cd332588e20220b5"
+``` 
+curl -X POST "http://localhost:8082/api/comments/$COMMENT_ID/replies" \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{
+    "author": "Ответчик",
+    "text": "Это ответ на комментарий"
+  }'
+```  
+#### see all comments again (after changing one)
+```
+docker compose exec mongodb mongosh myservice_mongo --eval "db.comments.find().pretty()"
+```
+
+## PostgeSQL
+### 1. Database Schema Design (`schema.sql`)
+- **Tables:** `users`, `projects`, `tasks`
+- **Primary Keys:** `id SERIAL PRIMARY KEY` for all tables
+- **Foreign Keys:** `CASCADE`/`SET NULL`/`RESTRICT`
+- **Constraints:** `NOT NULL`, `UNIQUE`, `CHECK` (status validation, priority range 1-5)
+- **Soft Delete:** `is_deleted` flag for users (history preservation)
+- **Cascade Rules:**
+  - `tasks.project_id -> projects.id ON DELETE CASCADE` (tasks deleted when project is deleted)
+  - `tasks.assignee_id -> users.id ON DELETE SET NULL` (tasks remain, assignee becomes NULL)
+  - `tasks.creator_id -> users.id ON DELETE RESTRICT` (tasks remain, creator remains in history. SET NULL is not quite good cause it wont keep the info about who created the task. so RESTRICT)
+
+### 2. Indexes for Query Optimization
+| Index | Table | Columns | Purpose |
+|-------|-------|---------|---------|
+| `idx_users_login` | users | login (WHERE is_deleted = FALSE) | Fast login lookup |
+| `idx_users_first_name_last_name` | users | first_name, last_name | Name search |
+| `idx_projects_name` | projects | name | Project search by name |
+| `idx_projects_owner_id` | projects | owner_id | JOIN with users |
+| `idx_tasks_project_id` | tasks | project_id | Filter tasks by project |
+| `idx_tasks_assignee_id` | tasks | assignee_id | Filter tasks by assignee |
+| `idx_tasks_creator_id` | tasks | creator_id | Filter tasks by creator |
+| `idx_tasks_status` | tasks | status | Filter by task status |
+| `idx_tasks_project_priority` | tasks | project_id, priority DESC | Sorting by priority within project |
+| `idx_users_name_trgm` | users | first_name, last_name (GIN) | Pattern matching with `LIKE '%...%'` |
+
+### 3. Test Data 
+`data.sql`:
+- **Users:** 10 records 
+- **Projects:** 10 records across different owners
+- **Tasks:** 10 records with various statuses and priorities
+
+`bigger_data.sql`:
+- **Users:** 10000 records 
+- **Projects:** 1000 records across different owners
+- **Tasks:** 5000 records with various statuses and priorities
+
+### 4. SQL Queries (`queries.sql`)
+All API operations implemented as SQL
+| Operation | SQL Query |
+|-----------|-----------|
+| Create user | `INSERT INTO users ... RETURNING id` |
+| Find user by login | `SELECT ... WHERE login = $1 AND is_deleted = FALSE` |
+| Search by name mask | `SELECT ... WHERE first_name ILIKE '%...%'` |
+| Create project | `INSERT INTO projects ... RETURNING id` |
+| Search project by name | `SELECT ... WHERE name ILIKE '%...%'` |
+| Get all projects | `SELECT ... ORDER BY created_at DESC` |
+| Create task | `INSERT INTO tasks ... RETURNING id` |
+| Get tasks by project | `SELECT ... LEFT JOIN users ... WHERE project_id = $1` |
+| Get task by ID | `SELECT ... JOIN projects, users ... WHERE task.id = $1` |
+| Update task status | `UPDATE tasks SET status = $1, updated_at = NOW()` |
+| Project statistics | `COUNT(CASE WHEN status = 'TODO' ...) GROUP BY project` |
+| Soft delete user | `UPDATE users SET is_deleted = TRUE WHERE id = $1` |
+
+### 5. Optimization Analysis (`optimization.md`)
+EXPLAIN ANALYZE results before and after index creation
+| Query | W/o index | With index | Query acceleration |
+|-------|------|-------------|-------------|
+| search by login | 0.101 ms (seq scan) | 0.033 ms (index scan) | ~3x |
+| search by mask | 0.426 ms (seq scan) | 0.070 ms (bitmap heap scan) | ~6x |
+| JOIN tasks->users | 2.501 ms (seq scan) | 0.075 ms (index scan) | ~33x |
+
+### 6. API to PostgreSQL Integration
+The C++ API (`postgres_storage.cpp`) now uses `userver::storages::postgres::Cluster` to execute SQL queries instead of in-memory storage. All handlers (`RegisterHandler`, `LoginHandler`, `UserSearchHandler`, etc.) work transparently with the database.
+
+## How to Run
+```
+git clone -b task-03 --single-branch https://github.com/xuxusw/myservice.git
+```
+```
+cd myservice
+```
+```
+docker compose up -d
+```
+Check running containers:
+```
+docker compose ps
+```
+Exec SQL scripts:
+```
+docker compose exec -T postgres psql -U myservice -d myservice_db < postgresql/schemas/schema.sql
+```
+```
+docker compose exec -T postgres psql -U myservice -d myservice_db < postgresql/schemas/data.sql
+```
+(you can also exec `bigger_data.sql`. but be prepaired that it'll make longer tables)  
+Move into myservice_db for running SQL commands:
+```
+docker compose exec postgres psql -U myservice -d myservice_db
+```
+Check created tables:
+```
+SELECT * FROM users;
+```
+```
+SELECT * FROM projects;
+```
+```
+SELECT * FROM tasks;
+```
+Run any SQL commands you want.
+
+## Basic info about the project:
 ## Data models  
 ### User
 | Field | Data Type | Description |
@@ -96,20 +327,26 @@ Authorization: Bearer <token>
 ## Project Structure
 ```
 myservice/
-├── src/
-│   ├── models/          # User, Project, Task
-│   ├── storage/         # In-memory storage
-│   ├── auth/            # JWT implementation
-│   ├── handlers/        # HTTP handlers
-│   └── main.cpp
-├── configs/             # YAML configs
-├── screenshots/         # Postman test results
+├── postgresql/
+│   └── schemas/
+│       ├── schema.sql          # Database schema (tables, indexes, constraints)
+│       ├── data.sql            # Test data (10+ records)
+│       ├── bigger_data.sql     # Bigger test data (5000+ records)
+├── queries.sql                 # SQL queries for all API operations
+├── optimization.md             # EXPLAIN ANALYZE results and optimization analysis
+├── optimization_bigger_data.md # EXPLAIN ANALYZE results for bigger data
+├── src/                        # API source code
+│   ├── models/                 # User, Project, Task models
+│   ├── storage/                # PostgresStorage (replaces InMemoryStorage)
+│   ├── auth/                   # JWT authentication
+│   └── handlers/               # HTTP handlers
+├── configs/                    # YAML configuration files
 ├── Dockerfile
 ├── docker-compose.yaml
 ├── openapi.yaml
 └── README.md
 ```
-**Note:** `auth_middleware.hpp`/`auth_middleware.cpp` in `/handlers` are not currently used. Authentication is implemented with userver's built-in AuthCheckerBase mechanism. 
+**Note:** `auth_middleware.hpp`/`auth_middleware.cpp` in `/handlers` are not currently used. Authentication is implemented with userver's built-in AuthCheckerBase mechanism.  
 
 # Docker run
 ```
@@ -117,21 +354,21 @@ myservice/
 docker build -t myservice .
 
 # Run container (without Swagger UI)
-docker run -d -p 8080:8080 --name myservice_test myservice 
+docker run -d -p 8082:8080 --name myservice_test myservice 
 
 # Or using docker compose (with Swagger UI)
 docker compose up -d
 (docker-compose up -d)
 ```
-* Service available at: http://localhost:8080 
-* Swagger UI documentation available at: http://localhost:8081
+* Service available at: http://localhost:8082 
+* Swagger UI documentation available at: http://localhost:8083
 
 **Note:** Swagger UI in browser may show CORS errors. For live testing, use Postman (import `openapi.yaml`) or curl commands.
 
 ## Examples
 ### Register
 ```
-curl -X POST http://localhost:8080/api/register \
+curl -X POST http://localhost:8082/api/register \
   -H "Content-Type: application/json" \
   -d '{
     "login": "user",
@@ -143,7 +380,7 @@ curl -X POST http://localhost:8080/api/register \
 ```
 ### Login 
 ```
-curl -X POST http://localhost:8080/api/login \
+curl -X POST http://localhost:8082/api/login \
   -H "Content-Type: application/json" \
   -d '{
     "login": "user",
@@ -155,16 +392,16 @@ curl -X POST http://localhost:8080/api/login \
 TOKEN="<your-token>"
 
 # login search
-curl -X GET "http://localhost:8080/api/users/search?login=ivan" \
+curl -X GET "http://localhost:8082/api/users/search?login=ivan" \
   -H "Authorization: Bearer $TOKEN"
 
 # first_name and last_name masks search
-curl -X GET "http://localhost:8080/api/users/search?first_name=Ivan&last_name=Ivanov" \
+curl -X GET "http://localhost:8082/api/users/search?first_name=Ivan&last_name=Ivanov" \
   -H "Authorization: Bearer $TOKEN"
 ```
 ### Create Project (Authenticated)
 ```
-curl -X POST http://localhost:8080/api/projects \
+curl -X POST http://localhost:8082/api/projects \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $TOKEN" \
   -d '{
@@ -175,7 +412,7 @@ curl -X POST http://localhost:8080/api/projects \
 ```
 ### Get Projects (Authenticated)
 ```
-curl -X GET http://localhost:8080/api/projects \
+curl -X GET http://localhost:8082/api/projects \
   -H "Authorization: Bearer $TOKEN"
 ```
 ### Create Task (Authenticated)
@@ -183,7 +420,7 @@ The project with the using project id must exist.
 (/api/projects/{id}/tasks)
 
 ```
-curl -X POST http://localhost:8080/api/projects/1/tasks \
+curl -X POST http://localhost:8082/api/projects/1/tasks \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $TOKEN" \
   -d '{
@@ -241,7 +478,7 @@ curl -X POST http://localhost:8080/api/projects/1/tasks \
 OpenAPI 3.0 specification: [`openapi.yaml`](openapi.yaml).
 Created with VS Code OpenAPI extension and validated in Swagger Editor. 
 
-View interactive documentation at `http://localhost:8081` Swagger UI (after `docker compose up -d`).
+View interactive documentation at `http://localhost:8083` Swagger UI (after `docker compose up -d`).
 Or view without running service [Swagger Editor](https://petstore.swagger.io/?url=https://raw.githubusercontent.com/xuxusw/myservice/main/openapi.yaml) (CORS errors. For live testing, use Postman (import `openapi.yaml`) or curl commands.)
 
 
